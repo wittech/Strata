@@ -9898,21 +9898,74 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     return out_dir
 
 
+def build_qwen4_engine(gpu: dict, toolkit, yes: bool, program: str) -> Path:
+    """Build Qwen4's selected program on Linux with code for the local NVIDIA cards, without a release feed.
+
+    The .strata tiers use the standalone q4lite project; GGUF uses the main project at the q4_lite geometry.
+    Keep both separate from Flash-Next and from each other, including their CMake caches and CUDA toolkits.
+    """
+    acquisition.require("a Qwen4 engine build")
+    if program not in (qwen4_family.STRATA_PROGRAM, qwen4_family.GGUF_PROGRAM):
+        fail(f"cannot compile the Qwen4 engine program {program!r}")
+    src = engine_src()
+    standalone = program == qwen4_family.STRATA_PROGRAM
+    project = src / "src" / "q4lite" if standalone else src
+    if not (project / "CMakeLists.txt").is_file():
+        fail(f"cannot compile {program} locally: engine source not found at {project}")
+    archs = local_build_archs(gpu.get("archs", [gpu["arch"]]), gpus())
+    toolkit = int(toolkit or 13)
+    nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit}, yes)
+    tag = f"q4_lite-{program}-cuda{toolkit}"
+    build_dir, out_dir = ROOT / f"build-{tag}", home() / f"engine-{tag}"
+    defs = [f"-DCMAKE_CUDA_ARCHITECTURES={';'.join(map(str, archs))}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
+            *toolkit_root_defs(nvcc), *host_compiler_defs(True)]
+    if standalone:
+        defs += [f"-DQ4LITE_CUDA_ARCH={';'.join(map(str, archs))}", "-DQ4LITE_HIP=OFF"]
+    else:
+        defs += ["-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF",
+                 "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF",
+                 "-DSTRATA_BUILD_LING32=OFF", *engine_defs(archs, toolkit)]
+    say(f"  Compiling {program} locally for " + ", ".join(f"sm_{arch}" for arch in archs) + f" (CUDA {toolkit}) ...")
+    cmake_build(project, build_dir, program, defs, vcvars, f"build-{tag}.bat")
+    exe = qwen4_family.program_file(program)
+    built = build_dir / exe
+    if not built.is_file():
+        fail(f"local build of {program} finished but {exe} was not found in {build_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(built, out_dir / exe)
+    (out_dir / exe).chmod((out_dir / exe).stat().st_mode | 0o755)
+    if not standalone:
+        if (build_dir / KQ_LIB).is_file():
+            shutil.copy2(build_dir / KQ_LIB, out_dir / KQ_LIB)
+        else:
+            (out_dir / KQ_LIB).unlink(missing_ok=True)
+    bindir = Path(nvcc).parent
+    libs = [str(d) for d in (bindir, bindir / "x64", bindir.parent / "lib64", bindir.parent / "targets" / "x86_64-linux" / "lib") if d.is_dir()]
+    meta = {"version": source_version(), "backend": "cuda", "source": "local", "shape": qwen4_family.SHAPE,
+            "entrypoint": exe, "archs": archs, "toolkit": toolkit, "cuda_dirs": libs}
+    (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    ok(f"built {program} locally: {out_dir / exe}")
+    return out_dir
+
+
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
-    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
+    separate component next to the Strata engine (shape_engine_fetch); `--build` outside CONTROL mode compiles supported shapes locally, including Qwen4 on Linux NVIDIA."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+        eng = None
+        if shape == qwen4_family.SHAPE and not hip and sys.platform == "linux":
+            eng = build_qwen4_engine(gpu, cuda_tk, getattr(a, "yes", False), SHAPE_ENGINE.get("program") or qwen4_family.GGUF_PROGRAM)
+        elif shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
-            if eng is not None:
-                exe_path = eng / shape_engine.exe_name(shape)
-                SHAPE_ENGINE["local_exe"] = str(exe_path)
-                meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
-                lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
-                return llama, eng, meta, lib_dirs, gpu, "none"
+        if eng is not None:
+            meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+            SHAPE_ENGINE["local_exe"] = str(eng / (meta.get("entrypoint") or shape_engine.exe_name(shape)))
+            lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
+            lib_dirs = list(dict.fromkeys(meta.get("cuda_dirs", []) + lib_dirs))
+            return llama, eng, meta, lib_dirs, gpu, "none"
     found = shape_engine_fetch(a)
     if found is None:
         return llama, home() / "engine", {"version": "99.0.0", "source": "local", "component": "missing"}, [], gpu, "none"
@@ -12003,7 +12056,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if meta.get("component") == "missing":
         pass                                           # no engine yet: the files download now, the engine is looked up when the model loads (set up again to finish the tokenizer)
     else:
-        engine_program = Path(eng) / qwen4_family.EXE
+        engine_program = Path(SHAPE_ENGINE["local_exe"]) if SHAPE_ENGINE.get("local_exe") else Path(eng) / qwen4_family.EXE
         ok(f"engine: {engine_program}")
         if not (Path(eng) / qwen4_family.STRATA_EXE).is_file():
             warn(f"the installed engine has no {qwen4_family.STRATA_EXE} yet: {fam['title']} {model} starts after the engine is updated (Download / repair in the app, or `strata update`)")

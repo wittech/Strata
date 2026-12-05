@@ -93,6 +93,26 @@ Follow [contribution validation requirements](../.github/CONTRIBUTING.md) before
 
 [NVIDIA data center cards](NVIDIA_DATACENTER.md) explains the build recipes and the limits of older downloaded packages.
 
+### Qwen4 on Linux with NVIDIA
+
+From a full source checkout, compile Qwen4-35B-A3B with the CUDA toolkit installed on the server:
+
+```bash
+nvcc --version
+./setup.sh --family qwen4-35b-a3b --build --cuda 13 --no-start
+```
+
+Keep your existing model, context and data-folder flags when repeating setup. `--no-start` finishes installation without starting the server.
+Setup still downloads any missing Python packages and model files. This engine build does not read the update feed or download a release engine.
+The source checkout includes the engine's C++ and CUDA dependencies.
+
+Setup compiles code for the detected cards, including `sm_90` on H100/H200. The Compact, Balanced and Ultra `.strata` builds use
+`strata-q4-lite`; the Unsloth GGUF builds use `strata` compiled for the `q4_lite` geometry. Their build and install folders are separate
+from the main engine and from each other. The saved start configuration points to the local executable and the toolkit's library folders.
+To select a particular toolkit, set `STRATA_NVCC=/usr/local/cuda-13.0/bin/nvcc` to its actual path before running setup.
+
+This path has command and configuration regression tests. It has not been compiled with CUDA or run on an H200 in this change's local validation.
+
 For the Terminal monitor from a checkout:
 
 ```bash
