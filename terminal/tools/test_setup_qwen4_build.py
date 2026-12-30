@@ -88,6 +88,29 @@ class Qwen4Build(unittest.TestCase):
         self.assertEqual(setup.engine_exe(eng), str(eng / family.EXE))
         self.assertEqual((eng / setup.KQ_LIB).read_bytes(), b"kernel library")
 
+    def test_main_install_builds_strata_for_the_selected_cuda_toolkit(self):
+        # install_qwen4_main sets the shape without a program, including for .strata tiers.
+        setup.SHAPE_ENGINE.pop("program")
+        args = argparse.Namespace(build=True, yes=True, backend="cuda")
+        with mock.patch.object(setup, "shape_engine_fetch") as fetch, contextlib.redirect_stdout(io.StringIO()):
+            _, eng, meta, libs, _, _ = setup.qwen4_engine_result(args, self.gpu, False, [], 12)
+        fetch.assert_not_called()
+        (src, _, target, defs), = self.commands
+        self.assertEqual((src, target), (self.src, "strata"))
+        self.assertIn("-DSTRATA_GEOMETRY=q4_lite", defs)
+        self.assertIn("-DSTRATA_WINDOW_MAX_T=128", defs)
+        self.assertIn("-DSTRATA_EXPERIMENTAL_SM60=ON", defs)
+        self.assertEqual(meta["toolkit"], 12)
+        self.assertIn(str(self.cuda_lib), libs)
+        self.assertEqual(setup.engine_exe(eng), str(eng / family.EXE))
+
+    def test_sycl_does_not_start_a_cuda_build(self):
+        args = argparse.Namespace(build=True, backend="sycl")
+        with mock.patch.object(setup, "shape_engine_fetch", return_value=None) as fetch:
+            setup.shape_engine_step(args, {"index": 0}, "none")
+        fetch.assert_called_once_with(args, backend="sycl")
+        self.assertEqual(self.commands, [])
+
     def test_build_failure_stops_without_downloading_an_engine(self):
         with mock.patch.object(setup, "cmake_build", side_effect=SystemExit(1)), \
                 mock.patch.object(setup, "shape_engine_fetch") as fetch, contextlib.redirect_stdout(io.StringIO()):
